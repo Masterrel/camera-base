@@ -2,7 +2,18 @@
 # -*- coding: utf-8 -*-
 """
 Збірка бази камер для застосунку «Камери швидкості» (запускається GitHub Actions раз на добу).
-build_camera_base v2.2
+build_camera_base v2.3
+
+Що нового у v2.3:
+  Захист від випадково стертих камер. Якщо камера зникла з мапи МВС, скрипт звіряє її
+  з текстовою таблицею на тій самій сторінці МВС:
+    - є в таблиці   -> камера лишається в базі (координати з попередньої бази);
+    - немає в таблиці -> камеру прибрано, як і раніше;
+    - таблиця недоступна -> камера лишається до наступної вдалої звірки.
+  Рядок таблиці, який уже зайнятий камерою з мапи, вдруге не рахується, тому заміна
+  приладу (новий серійний номер на тому ж місці) не створює дубля.
+  Одноразово повертаються 34 камери, що зникли з мапи МВС 30.12.2026 (SEED_2026_12_30).
+  У meta.json додано поле table_check (підсумок звірки). Формат cameras.json не змінився.
 
 Що нового у v2.2:
   Історія змін: окремий файл changes.json (поруч із meta.json) зі списком останніх
@@ -42,10 +53,10 @@ MIN_RATIO від попередньої бази МВС. Якщо не так �
 Тільки стандартна бібліотека Python 3.8+.
 
 Запуск:
-    python build_camera_base_v2.2.py --out docs
+    python build_camera_base_v2.3.py --out docs
 Тест без інтернету:
-    python build_camera_base_v2.2.py --out docs --mvs-file "збережена сторінка або kml" \
-        --osm-file overpass.json
+    python build_camera_base_v2.3.py --out docs --mvs-file "збережена сторінка або kml" \
+        --osm-file overpass.json --table-file "сторінка МВС.html"
 """
 
 import argparse
@@ -60,8 +71,10 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from functools import lru_cache
+from html.parser import HTMLParser
 
-VERSION = "2.2"
+VERSION = "2.3"
 
 MVS_MID = "14SmaBRAck6Ei7MKT_fDhI5ZJZNp_-NI"
 MVS_PAGE = ("https://mvs.gov.ua/katalog-poslug/servisi-ta-poslugi-organiv-sistemi-vnutrisnix-sprav/"
@@ -91,6 +104,10 @@ SPEED_MATCH_M = 150     # радіус пошуку maxspeed в OSM, метри
 MOVE_MIN_M = 5          # зміщення координат менше цього не вважається зміною
 CHANGE_ITEMS_MAX = 40   # скільки змін максимум перелічувати в meta.json
 
+TABLE_MIN_ROWS = 200    # у таблиці МВС зараз 495 рядків; менше 200 — таблиця не прочиталась
+TABLE_MIN_SCORE = 0.60  # мінімальна схожість адреси камери з рядком таблиці (0..1)
+SAME_PLACE_M = 30       # без таблиці: нова камера ближче цього і з тим же напрямком = заміна
+
 CAMERAS_FILE = "cameras.json"
 META_FILE = "meta.json"
 CHANGES_FILE = "changes.json"
@@ -107,6 +124,46 @@ F_DIR = "Напрямок спрямування приладу"
 F_GPS = "GPS координати"
 
 UA = f"CameraAlert-base-builder/{VERSION} (+https://github.com/{os.environ.get('GITHUB_REPOSITORY', 'local')})"
+
+
+# 34 камери з бази 29.12.2026, які 30.12.2026 зникли з мапи МВС, але лишились у таблиці МВС.
+# Використовуються один раз: після першої вдалої збірки v2.3 вони вже є в самій базі.
+SEED_2026_12_30 = json.loads(r"""[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[32.24194,48.577228]},"properties":{"osm_id":"mvs/Expert-FS_E19089391","maxspeed":"50","name":"м. Кропивницький, вул. Холодноярська, 196","direction":"вул. Короленка"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[32.286923,48.52071]},"properties":{"osm_id":"mvs/Expert-FS_E75053531","maxspeed":"50","name":"м. Кропивницький, вул. Полтавська, 40","direction":"пл. Дружби народів"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[32.25648,48.492737]},"properties":{"osm_id":"mvs/Expert-FS_E75053645","maxspeed":"50","name":"м. Кропивницький, вул. Яновського, 65","direction":"вул. Святослава Хороброго"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[26.64087,50.609055]},"properties":{"osm_id":"mvs/HOAG-50_055-01_25","name":"М-06 Київ-Чоп 299+873","direction":"м. Київ"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[26.64094,50.608738]},"properties":{"osm_id":"mvs/HOAG-50_062-01_25","name":"М-06 Київ-Чоп 299+894","direction":"м. Рівне"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.4535291,50.4796486]},"properties":{"osm_id":"mvs/КАСКАД_001-1118","maxspeed":"50","name":"м. Київ, вул. Олени Теліги, 37","direction":"вул. Ольжича"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.530181,50.456731]},"properties":{"osm_id":"mvs/КАСКАД_002-1118","maxspeed":"50","name":"м. Київ, Набережне шосе, 4","direction":"міст Метро"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.593149,50.417382]},"properties":{"osm_id":"mvs/КАСКАД_003-1118","maxspeed":"50","name":"м. Київ, Дніпровська набережна / вул. Причальна","direction":"вул. Березняківська"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.6256135,50.4674773]},"properties":{"osm_id":"mvs/КАСКАД_004-1118","maxspeed":"50","name":"м. Київ, вул. Братиславська, 18","direction":"просп. Броварський"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.4554829,50.4313361]},"properties":{"osm_id":"mvs/КАСКАД_005-1118","maxspeed":"50","name":"м. Київ, Чоколівський бульвар, 24","direction":"Севастопольська площа"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.5409262,50.4921092]},"properties":{"osm_id":"mvs/КАСКАД_007-0519","maxspeed":"50","name":"м. Київ, Північний міст на Лівий берег","direction":"Лівий берег"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.6013444,50.4528325]},"properties":{"osm_id":"mvs/КАСКАД_008-0519","maxspeed":"50","name":"м. Київ, просп. Броварський / М.Лівобережна","direction":"м. Лівобережна"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.6100714,50.4556115]},"properties":{"osm_id":"mvs/КАСКАД_009-0519","maxspeed":"50","name":"м. Київ, просп. Броварський/ вул. Будівельників","direction":"м. Дарниця"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.5408259,50.4923218]},"properties":{"osm_id":"mvs/КАСКАД_010-0519","maxspeed":"50","name":"м. Київ, Північний міст на Правий берег","direction":"Правий берег"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.5912394,50.3946486]},"properties":{"osm_id":"mvs/КАСКАД_011-0519","maxspeed":"50","name":"м. Київ, Південний міст на лівий берег","direction":"Правий берег"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.5905166,50.3950089]},"properties":{"osm_id":"mvs/КАСКАД_012-0519","maxspeed":"50","name":"м. Київ, Південний міст на правий берег","direction":"Лівий берег"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.5081673,50.507666]},"properties":{"osm_id":"mvs/КАСКАД_013-0519","maxspeed":"50","name":"м. Київ, просп. Володимира Івасюка, 25","direction":"вул. Левка Лук'яненка"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.6196292,50.5216466]},"properties":{"osm_id":"mvs/КАСКАД_014-0519","maxspeed":"50","name":"м. Київ, просп. Червоної Калини, 56","direction":"вул. Костянтина Данькевича"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.6160431,50.5150838]},"properties":{"osm_id":"mvs/КАСКАД_015-0519","maxspeed":"50","name":"м. Київ, просп. Червоної Калини, 65","direction":"бульв. Володимира Висоцького"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.5490728,50.4203276]},"properties":{"osm_id":"mvs/КАСКАД_016-0519","maxspeed":"50","name":"м. Київ, бульв. Миколи Міхновського, 36","direction":"м. Дружби Народів"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.5462852,50.4190492]},"properties":{"osm_id":"mvs/КАСКАД_017-0519","maxspeed":"50","name":"м. Київ, бульв. Миколи Міхновського, 27","direction":"вул. Старонаводницька"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.5610036,50.3279389]},"properties":{"osm_id":"mvs/КАСКАД_018-0519","maxspeed":"50","name":"м. Київ, Столичне шосе, 58","direction":"м.Обухів"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.5607995,50.3281354]},"properties":{"osm_id":"mvs/КАСКАД_019-0519","maxspeed":"50","name":"м. Київ, Столичне шосе, 58","direction":"м.Київ"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.6817913,50.4026917]},"properties":{"osm_id":"mvs/КАСКАД_020-1219","maxspeed":"50","name":"м. Київ, Харківська площа (лівий проїзд)","direction":"м. Бориспіль"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.6827804,50.4023084]},"properties":{"osm_id":"mvs/КАСКАД_021-0519","maxspeed":"50","name":"м. Київ, Харківська площа (правий проїзд)","direction":"м. Бориспіль"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.6176337,50.4781378]},"properties":{"osm_id":"mvs/КАСКАД_292-1221","maxspeed":"50","name":"м. Київ, вул. Братиславська, 9Г","direction":"вул. Осипа Мандельштама"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.5968052,50.5106667]},"properties":{"osm_id":"mvs/КАСКАД_293-1221","maxspeed":"50","name":"м. Київ, вул. Рональда Рейгана, 32","direction":"пр.Червоної Калини"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.4393993,50.5042093]},"properties":{"osm_id":"mvs/КАСКАД_294-1221","maxspeed":"50","name":"м. Київ, вул. Наталії Ужвій, 1","direction":"вул. Новомостицька"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.4382479,50.504729]},"properties":{"osm_id":"mvs/КАСКАД_295-1221","maxspeed":"50","name":"м. Київ, просп. Правди, 58","direction":"вул. Світлицького"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.458702,50.5051573]},"properties":{"osm_id":"mvs/КАСКАД_296-1221","maxspeed":"50","name":"м. Київ, вул. Ярослава Івашкевича, 5","direction":"вул. Пріорська"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.4594983,50.5050907]},"properties":{"osm_id":"mvs/КАСКАД_297-1221","maxspeed":"50","name":"м. Київ, вул. Автозаводська, 24/1","direction":"вул. Коноплянська"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.5005338,50.3903425]},"properties":{"osm_id":"mvs/КАСКАД_298-1221","maxspeed":"50","name":"м. Київ, просп. Голосіївський, 96 (в напрямку вул. Маричанська)","direction":"вул. Маричанська"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.5009376,50.3903294]},"properties":{"osm_id":"mvs/КАСКАД_299-1221","maxspeed":"50","name":"м. Київ, просп. Голосіївський, 96 (в напрямку вул. Виставкова)","direction":"вул. Виставкова"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[30.6037906,50.5017015]},"properties":{"osm_id":"mvs/КАСКАД_301-1221","maxspeed":"50","name":"м. Київ, вул. Рональда Рейгана, 9","direction":"пр. Червоної Калини"}}
+]""")
 
 
 def log(msg):
@@ -369,7 +426,7 @@ def _speed_txt(v):
     return f"{v} км/год"
 
 
-def describe_changes(old_base, new_base, ts):
+def describe_changes(old_base, new_base, ts, returned=()):
     """Порівнює стару й нову бази за osm_id. Повертає словник last_change."""
     def index(base):
         res = {}
@@ -387,7 +444,7 @@ def describe_changes(old_base, new_base, ts):
     for fid in sorted(set(new) - set(old)):
         pr, _ = new[fid]
         added += 1
-        text = "нова камера"
+        text = "камеру повернуто (зникла з мапи МВС, але є в таблиці МВС)" if fid in returned else "нова камера"
         if pr.get("maxspeed"):
             text += f", обмеження швидкості {_speed_txt(pr['maxspeed'])}"
         items.append({"kind": "added", "name": pr.get("name", fid), "text": text})
@@ -430,6 +487,228 @@ def describe_changes(old_base, new_base, ts):
     }
 
 
+# ---------------------------------------------------------------- таблиця МВС: звірка
+
+class _TableParser(HTMLParser):
+    """Рядки всіх таблиць сторінки МВС: (населений пункт або "", [тексти комірок])."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows, self.section, self.text = [], "", ""
+        self.depth, self.row, self.cell = 0, None, None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            if self.depth == 0:
+                titles = re.findall(r"у\s+межах\s+((?:м|с|смт)\.?\s*[^\n]+)", self.text)
+                self.section = clean(titles[-1]) if titles else ""
+                self.text = ""
+            self.depth += 1
+        elif self.depth and tag == "tr":
+            self.row, self.cell = [], None
+        elif self.depth and tag in ("td", "th") and self.row is not None:
+            self.cell = []
+        elif self.cell is not None:
+            if tag in ("br", "p", "div"):
+                self.cell.append(" ")
+        elif not self.depth and tag in ("p", "h1", "h2", "h3", "h4", "div", "figure"):
+            self.text += "\n"
+
+    def handle_endtag(self, tag):
+        if tag == "table" and self.depth:
+            self.depth -= 1
+        elif tag in ("td", "th") and self.cell is not None:
+            self.row.append(clean("".join(self.cell)))
+            self.cell = None
+        elif tag == "tr" and self.row is not None:
+            if self.row:
+                self.rows.append((self.section, self.row))
+            self.row = None
+
+    def handle_data(self, data):
+        if self.cell is not None:
+            self.cell.append(data)
+        elif not self.depth:
+            self.text += data
+
+
+_LAT = str.maketrans("ABCEHIKMOPTXYabceikmoptxy", "АВСЕНІКМОРТХУавсеікмортху")
+_STOP = {"вул", "вулиця", "вулиці", "вулиць", "просп", "проспект", "проспекту", "пр", "прт", "пркт",
+         "пров", "бульв", "бульвар", "перехр", "перехрестя", "перех", "у", "в", "на", "до", "та", "і",
+         "з", "м", "с", "смт", "пл", "площа", "площі", "напрямку", "напрямок", "біля", "корп"}
+_KM = re.compile(r"(\d{1,4})\s*\+\s*(\d{3})(?!\d)")
+_ROAD = re.compile(r"\b([МНРТ])\s*-?\s*(\d{2})(?:\s*-\s*(\d{2}))?(?!\d)")
+
+
+@lru_cache(maxsize=None)
+def _norm(s):
+    s = clean(s).translate(_LAT)
+    return re.sub(r"['’ʼ`‘]", "", s)
+
+
+@lru_cache(maxsize=None)
+def _tokens(*parts):
+    """Значущі слова адреси (перші 5 літер — щоб не заважали відмінки) і номери."""
+    s = " ".join(_norm(p) for p in parts if p).lower()
+    s = re.sub(r"\bпр-к?т\b", " ", s)
+    s = re.sub(r"(\d)-?([а-яіїєґ])(?![а-яіїєґ])", r"\1\2", s)     # 38-А = 38а
+    return frozenset(w[:5] for w in re.findall(r"[0-9a-zа-яіїєґ]+", s) if w not in _STOP)
+
+
+@lru_cache(maxsize=None)
+def _split_dir(s):
+    """Адреса з напрямком у дужках -> (адреса, напрямок). Примітки після напрямку відкидає."""
+    m = re.search(r"\((?:у|в)\s+(?:\w+\s+)?напрямку\s+([^()]*)\)?", s)
+    return (s[:m.start()], m.group(1)) if m else (s, "")
+
+
+def _dice(a, b):
+    return 2.0 * len(a & b) / (len(a) + len(b)) if a and b else 0.0
+
+
+@lru_cache(maxsize=None)
+def _road_key(s):
+    """('М-06', '299+873') або None, якщо в тексті немає кілометра."""
+    s = _norm(s)
+    km = _KM.findall(s)
+    if not km:
+        return None
+    road = _ROAD.search(s.upper())
+    idx = "-".join(x for x in road.groups() if x) if road else ""
+    return idx, f"{int(km[-1][0])}+{km[-1][1]}"
+
+
+def parse_mvs_table(raw):
+    """HTML сторінки МВС -> список рядків таблиць, придатних для порівняння."""
+    p = _TableParser()
+    p.feed(raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw)
+    out = []
+    for section, cells in p.rows:
+        if not any(re.search(r"\d\s*км\s*/\s*год", c) for c in cells):
+            continue                                    # шапка таблиці
+        if section:
+            addr, direction = _split_dir(cells[0])
+            out.append({"city": _norm(section).lower(), "key": None, "addr": _tokens(addr),
+                        "dir": _tokens(direction), "tok": _tokens(cells[0]), "text": f"{section}, {cells[0]}"})
+        elif len(cells) >= 3:
+            key = _road_key(f"{cells[0]} {cells[2]}")
+            if key:
+                m = re.search(r"(?:у напрямку|приладу)\s+([^()]+)\)?\s*$", cells[1])
+                out.append({"city": "", "key": key, "tok": _tokens(m.group(1) if m else ""),
+                            "text": " ".join(cells[:3])})
+    return out
+
+
+def _score(place, direction, row):
+    """Схожість камери з рядком таблиці: 0 — точно не вона, 1 — повний збіг."""
+    if row["key"]:
+        key = _road_key(place)
+        if not key or key[1] != row["key"][1]:
+            return 0.0
+        if key[0] and row["key"][0] and key[0] != row["key"][0]:
+            return 0.0
+        return 0.7 + 0.3 * _dice(_tokens(direction), row["tok"])
+    city, pl = row["city"].replace(" ", ""), _norm(place).lower().replace(" ", "")
+    if not pl.startswith(city):
+        return 0.0
+    address = re.sub(r"^\s*(?:м|с|смт)\.?\s*" + re.escape(re.sub(r"^(?:м|с|смт)\.?\s*", "", row["city"])),
+                     " ", _norm(place).lower())
+    addr = _tokens(_split_dir(address)[0])
+    num_a = {t for t in addr if t[0].isdigit()}
+    num_b = {t for t in row["addr"] if t[0].isdigit()}
+    if num_a and num_b and not num_a & num_b:
+        return 0.0                                      # різні номери будинків
+    return max(_dice(_tokens(address, direction), row["tok"]),
+               0.8 * _dice(addr, row["addr"]) + 0.2 * _dice(_tokens(direction), row["dir"]))
+
+
+def match_table(cams, rows, free):
+    """Розподіляє вільні рядки таблиці між камерами один-до-одного, найсхожіші — першими.
+    cams — [(ключ, місце, напрямок)]. Повертає {ключ: номер рядка}; зайняті прибирає з free."""
+    pairs = []
+    for key, place, direction in cams:
+        for i in free:
+            sc = _score(place, direction, rows[i])
+            if sc >= TABLE_MIN_SCORE:
+                pairs.append((-sc, str(key), i, key))
+    pairs.sort(key=lambda x: x[:3])
+    res = {}
+    for _, _, i, key in pairs:
+        if key not in res and i in free:
+            res[key] = i
+            free.discard(i)
+    return res
+
+
+def fetch_mvs_table(table_file=None):
+    """Рядки таблиці МВС або None, якщо сторінка недоступна чи не схожа на себе."""
+    for attempt in (1, 2, 3):
+        try:
+            if table_file:
+                with open(table_file, "rb") as f:
+                    raw = f.read()
+            else:
+                log(f"Таблиця МВС: {MVS_PAGE} (спроба {attempt})")
+                raw = http_get(MVS_PAGE, timeout=60)
+            rows = parse_mvs_table(raw)
+            if len(rows) < TABLE_MIN_ROWS:
+                raise ValueError(f"лише {len(rows)} рядків")
+            log(f"  прочитано {len(rows)} рядків")
+            return rows
+        except Exception as exc:
+            log(f"  не вдалося: {exc}")
+            if table_file:
+                break
+            time.sleep(10)
+    return None
+
+
+def _cam_row(f):
+    pr = f["properties"]
+    return pr["osm_id"], pr.get("name", ""), pr.get("direction", "")
+
+
+def keep_missing(geo, old_features, rows, speed_pts):
+    """Повертає в geo камери, що зникли з мапи МВС, але підтверджені таблицею.
+    Повертає (збережені, прибрані) — списки камер."""
+    now = {f["properties"]["osm_id"] for f in geo["features"]}
+    old_ids = {f["properties"]["osm_id"] for f in old_features}
+    missing = [f for f in old_features if f["properties"]["osm_id"] not in now]
+    if not missing:
+        return [], []
+
+    if rows is not None:
+        free = set(range(len(rows)))
+        match_table([_cam_row(f) for f in geo["features"]], rows, free)
+        found = match_table([_cam_row(f) for f in missing], rows, free)
+        keep = [f for f in missing if f["properties"]["osm_id"] in found]
+    else:
+        fresh = [f for f in geo["features"] if f["properties"]["osm_id"] not in old_ids]
+
+        def replaced(f):
+            a = _tokens(f["properties"].get("direction"))
+            return any(_dist_m(f["geometry"]["coordinates"], n["geometry"]["coordinates"]) <= SAME_PLACE_M
+                       and _dice(a, _tokens(n["properties"].get("direction"))) >= 0.5 for n in fresh)
+        keep = [f for f in missing if not replaced(f)]
+
+    kept_ids = {f["properties"]["osm_id"] for f in keep}
+    for f in keep:
+        lon, lat = f["geometry"]["coordinates"]
+        sp = nearest_speed(lat, lon, speed_pts) if speed_pts else None
+        props = dict(f["properties"])
+        if sp:
+            props["maxspeed"] = sp
+        geo["features"].append({"type": "Feature", "geometry": f["geometry"], "properties": props})
+    geo["features"].sort(key=lambda f: f["properties"]["osm_id"])
+    return keep, [f for f in missing if f["properties"]["osm_id"] not in kept_ids]
+
+
+def gh_warning(msg):
+    """Жовте попередження на сторінці запуску GitHub Actions."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning::{msg}", flush=True)
+
+
 def read_json(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -450,6 +729,7 @@ def main():
     ap.add_argument("--out", default="docs")
     ap.add_argument("--mvs-file", help="тест: KML / збережена сторінка МВС / zip замість інтернету")
     ap.add_argument("--osm-file", help="тест: відповідь Overpass (json) замість інтернету")
+    ap.add_argument("--table-file", help="тест: збережена сторінка МВС з таблицею замість інтернету")
     args = ap.parse_args()
 
     out_dir = os.path.abspath(args.out)
@@ -491,15 +771,39 @@ def main():
     speed_pts = osm_speed_points(osm)
 
     geo = build_geojson(recs, speed_pts, old_speed_by_id)
-    count = len(geo["features"])
-    log(f"Камер МВС: {count} (попередня база МВС: {old_count or '—'})")
-
-    # 3. Перевірка
-    if count < MIN_ABS_COUNT:
-        log(f"ПОМИЛКА: камер менше {MIN_ABS_COUNT}. База не змінена.")
+    map_count = len(geo["features"])
+    log(f"Камер на мапі МВС: {map_count} (попередня база: {old_count or '—'})")
+    if map_count < MIN_ABS_COUNT:
+        log(f"ПОМИЛКА: камер на мапі менше {MIN_ABS_COUNT}. База не змінена.")
         return 2
-    if old_count and count < old_count * MIN_RATIO:
-        log(f"ПОМИЛКА: камер {count} — менше {int(MIN_RATIO * 100)}% від {old_count}. База не змінена.")
+
+    # 3. Звірка зниклих камер із таблицею МВС
+    old_features = list(old_base.get("features", [])) if old_is_mvs else []
+    returned = set()
+    if not old_meta.get("table_check"):                 # перша збірка v2.3
+        have = {f["properties"]["osm_id"] for f in old_features}
+        seed = [f for f in SEED_2026_12_30 if f["properties"]["osm_id"] not in have]
+        returned = {f["properties"]["osm_id"] for f in seed}
+        old_features += seed
+    rows = fetch_mvs_table(args.table_file)
+    kept, dropped = keep_missing(geo, old_features, rows, speed_pts)
+    count = len(geo["features"])
+    how = "є в таблиці МВС" if rows is not None else "таблиця МВС недоступна, перевірити не вдалося"
+    if kept:
+        log(f"Зникли з мапи, але лишені в базі ({how}): {len(kept)}")
+        for f in kept:
+            log(f"  [лишено] {f['properties'].get('name')}")
+        gh_warning(f"{len(kept)} камер немає на мапі МВС, але їх лишено в базі ({how}).")
+    for f in dropped:
+        log(f"  [прибрано] {f['properties'].get('name')}")
+    if rows is None:
+        gh_warning("Таблиця на сторінці МВС недоступна: зниклі камери не звірено.")
+    log(f"Камер у базі: {count}" + (f"; рядків у таблиці МВС: {len(rows)}" if rows is not None else ""))
+
+    # Без таблиці різке зменшення мапи перевірити нічим — тоді базу не чіпаємо.
+    checked = count if rows is not None else map_count
+    if old_count and checked < old_count * MIN_RATIO:
+        log(f"ПОМИЛКА: камер {checked} — менше {int(MIN_RATIO * 100)}% від {old_count}. База не змінена.")
         return 2
 
     # 4. Запис
@@ -512,7 +816,7 @@ def main():
         data_updated_at = old_meta.get("data_updated_at") or ts
     else:
         if old_is_mvs and old_base.get("features"):
-            last_change = describe_changes(old_base, geo, ts)
+            last_change = describe_changes(old_base, geo, ts, returned)
             log(f"Зміни: {last_change['summary']}")
             for it in last_change["items"]:
                 log(f"  [{it['kind']}] {it['name']}: {it['text']}")
@@ -543,6 +847,13 @@ def main():
         "mvs_mid": mid,
         "osm_speed_ok": osm is not None,
         "builder": f"build_camera_base v{VERSION}",
+        "table_check": {
+            "ok": rows is not None,
+            "rows": len(rows) if rows is not None else 0,
+            "map_count": map_count,
+            "kept": len(kept),
+            "dropped": len(dropped),
+        },
     }
     if last_change:
         meta["last_change"] = last_change
@@ -554,4 +865,4 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 
-# build_camera_base v2.2
+# build_camera_base v2.3
